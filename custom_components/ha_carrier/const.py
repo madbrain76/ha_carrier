@@ -2,7 +2,7 @@
 
 from homeassistant.const import CONF_PASSWORD, CONF_UNIQUE_ID, CONF_USERNAME, Platform
 
-VERSION: str = "3.1.1"
+VERSION: str = "3.2.0"
 
 # Configuration Constants
 DOMAIN: str = "ha_carrier"
@@ -37,8 +37,11 @@ TO_REDACT_RAW: set[str] = {
     "href",
     "weatherPostalCode",
 }
+# Entry-level (Smart Thermostat) payloads also carry location and device ids.
+TO_REDACT_ENTRY_LEVEL: set[str] = {*TO_REDACT_RAW, "location_id", "deviceId"}
 TO_REDACT_DEVICE: set[str] = {"identifiers"}
-TO_REDACT_ENTITIES: set[str] = set()
+# Entity unique IDs are built from the system serial.
+TO_REDACT_ENTITIES: set[str] = {"unique_id", "previous_unique_id"}
 
 # Carrier accepts heating humidity targets from 0 (humidifier off) to 45 percent,
 # in steps of 5 percent; any other value is rejected by the API.
@@ -91,3 +94,6 @@ ERROR_UNKNOWN: str = "unknown"
 # A program write shows in a full read only after the Carrier cloud has taken it (live:
 # the old day right after the write, the new one ~40 s later), so read again after this.
 PROGRAM_READBACK_DELAY_S = 45
+# Cancelling system Vacation takes minutes to show in a full read (live: still on right
+# after the write, off within ~5 minutes), so read again after this.
+VACATION_READBACK_DELAY_S = 300

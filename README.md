@@ -4,6 +4,7 @@
 [![GitHub Activity][commits-shield]][commits]
 [![License][license-shield]](LICENSE)
 [![hacs][hacsbadge]][hacs]
+[![Quality Scale][quality-scale-shield]][quality-scale]
 
 ![Project Maintenance][maintenance-shield]
 [![BuyMeCoffee][buymecoffeebadge]][buymecoffee]
@@ -44,6 +45,7 @@ The integration adds a Home Assistant device per Carrier system, with entities f
   - `ha_carrier.set_activity_setpoint` edits an activity's set points without a hold (the current activity, or the one named by `activity`)
   - `ha_carrier.get_schedule` returns the zone's program and each activity's set points
   - `ha_carrier.set_program_day` replaces one day of the zone's program
+- `ha_carrier.cancel_system_vacation` turns off the system's Vacation; the **Resume** preset only clears a zone's hold and can drop back into Vacation
 
 ### Sensors
 
@@ -185,6 +187,31 @@ automation:
           preset_mode: resume
 ```
 
+**End Vacation and resume the schedule on return:**
+
+Vacation is system-wide, so cancel it once for any zone of the system, then resume each zone. Carrier's cloud can take a few minutes to take the change, so wait before resuming.
+
+```yaml
+automation:
+  - alias: "Carrier: end vacation when someone is home"
+    triggers:
+      - trigger: numeric_state
+        entity_id: zone.home
+        above: 0
+    actions:
+      - action: ha_carrier.cancel_system_vacation
+        target:
+          entity_id: climate.home_living_room
+      - delay: "00:05:00"
+      - action: climate.set_preset_mode
+        target:
+          entity_id:
+            - climate.home_living_room
+            - climate.home_bedroom
+        data:
+          preset_mode: resume
+```
+
 **Make the Sleep activity cooler in summer, without creating a hold:**
 
 ```yaml
@@ -266,7 +293,7 @@ If something isn't working as expected:
 3. Restart Home Assistant so initialization is captured with debug logs.
 4. Reproduce the issue.
 5. Click **Disable debug logging** — Home Assistant will download a log file.
-6. From the three-dot menu next to your Carrier device, click **Download diagnostics**.
+6. From the three-dot menu next to your Carrier device, click **Download diagnostics**. The file includes each system's Carrier data (Smart Thermostats too) and the integration's refresh and websocket health.
 7. [Open an issue](https://github.com/dahlb/ha_carrier/issues) and attach **both** the log file and the diagnostics file. Both files have personal information (serial numbers, account ID) automatically redacted.
 
 ### Common issues
@@ -304,4 +331,6 @@ Removing the integration does not change anything on your thermostat or in your 
 [releases]: https://github.com/dahlb/ha_carrier/releases
 [buymecoffee]: https://www.buymeacoffee.com/dahlb
 [buymecoffeebadge]: https://img.shields.io/badge/buy%20me%20a%20coffee-donate-yellow.svg?style=for-the-badge
+[quality-scale]: custom_components/ha_carrier/quality_scale.yaml
+[quality-scale-shield]: https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fdahlb%2Fha_carrier%2Fmain%2Fcustom_components%2Fha_carrier%2Fmanifest.json&query=%24.quality_scale&label=Quality%20Scale&style=for-the-badge&logo=home-assistant&color=41BDF5
 [usage-shield]: https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fanalytics.home-assistant.io%2Fcustom_integrations.json&query=%24.ha_carrier.total&style=for-the-badge&logo=home-assistant&label=Integration%20Usage&color=41BDF5&cacheSeconds=15600

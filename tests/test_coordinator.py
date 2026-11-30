@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import logging
 from types import SimpleNamespace
@@ -13,8 +14,10 @@ from carrier_api import (
     ActivityTypes,
     CarrierApiAuthError,
     CarrierApiConnectionError,
+    CarrierApiError,
     CarrierApiGraphqlError,
 )
+from carrier_api.api_websocket_data_updater import WebsocketDataUpdater
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import UpdateFailed
@@ -27,7 +30,12 @@ from custom_components.ha_carrier.const import (
     TRANSIENT_FAILURE_THRESHOLD,
     UNAUTHORIZED_RETRY_THRESHOLD,
 )
-from custom_components.ha_carrier.coordinator import CarrierDataUpdateCoordinator, poll_interval_for
+from custom_components.ha_carrier.coordinator import (
+    CarrierDataUpdateCoordinator,
+    ModeGuard,
+    ZoneGuard,
+    poll_interval_for,
+)
 from custom_components.ha_carrier.exceptions import CarrierUnauthorizedError
 from custom_components.ha_carrier.resiliency import ResiliencyState
 
@@ -106,7 +114,7 @@ async def test_update_attempts_refresh_when_previous_auth_count_is_escalated() -
         transient_threshold=TRANSIENT_FAILURE_THRESHOLD,
         consecutive_unauthorized=UNAUTHORIZED_RETRY_THRESHOLD,
     )
-    coordinator.data_flush = True
+    coordinator._data_flush = True
     coordinator.systems = [build_carrier_system()]
     full_refresh_called = False
 
@@ -115,7 +123,7 @@ async def test_update_attempts_refresh_when_previous_auth_count_is_escalated() -
         nonlocal full_refresh_called
         full_refresh_called = True
         self.resiliency.reset()
-        self.data_flush = False
+        self._data_flush = False
 
     with (
         patch.object(CarrierDataUpdateCoordinator, "_async_full_refresh", fake_full_refresh),
@@ -141,7 +149,7 @@ async def test_successful_write_reconciliation_clears_escalated_auth_state() -> 
         transient_threshold=TRANSIENT_FAILURE_THRESHOLD,
         consecutive_unauthorized=UNAUTHORIZED_RETRY_THRESHOLD,
     )
-    coordinator.data_flush = False
+    coordinator._data_flush = False
     coordinator.update_interval = None
 
     async def fake_refresh(self: CarrierDataUpdateCoordinator) -> None:
@@ -237,7 +245,7 @@ async def test_carrier_api_write_rejection_reconciles_and_raises_ha_error() -> N
 async def test_update_data_translates_unauthorized_refresh_to_reauth() -> None:
     """Escalate a fresh unauthorized refresh failure to HA reauthentication."""
     coordinator = CarrierDataUpdateCoordinator.__new__(CarrierDataUpdateCoordinator)
-    coordinator.data_flush = True
+    coordinator._data_flush = True
 
     async def fake_full_refresh() -> None:
         """Raise an escalated Carrier auth failure."""
@@ -250,15 +258,18 @@ async def test_update_data_translates_unauthorized_refresh_to_reauth() -> None:
         await coordinator._async_update_data()
 
     assert exc_info.type.__name__ == "ConfigEntryAuthFailed"
-    assert coordinator.data_flush is True
+    assert coordinator._data_flush is True
 
 
 @pytest.mark.asyncio
 async def test_update_data_keeps_plain_unauthorized_server_error_retryable() -> None:
-    """Keep non-escalated unauthorized transport errors on HA retry cadence."""
+    """Fail the first refresh on a non-escalated 401 and keep HA retry cadence."""
     coordinator = CarrierDataUpdateCoordinator.__new__(CarrierDataUpdateCoordinator)
-    coordinator.data_flush = True
+    coordinator._data_flush = True
     coordinator.update_interval = None
+    coordinator.data = None
+    coordinator.resiliency = ResiliencyState(unauthorized_threshold=3, transient_threshold=5)
+    coordinator.resiliency.consecutive_unauthorized = 1
 
     async def fake_full_refresh() -> None:
         """Raise a 401 transport response before resiliency escalation."""
@@ -270,8 +281,77 @@ async def test_update_data_keeps_plain_unauthorized_server_error_retryable() -> 
     ):
         await coordinator._async_update_data()
 
-    assert coordinator.data_flush is True
+    assert coordinator._data_flush is True
     assert coordinator.update_interval is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "consecutive_unauthorized", "consecutive_transient"),
+    [
+        (CarrierApiAuthError("unauthorized"), 1, 0),
+        (CarrierApiConnectionError("gateway timeout"), 0, 4),
+    ],
+)
+async def test_update_data_keeps_last_data_below_outage_threshold(
+    error: BaseException,
+    consecutive_unauthorized: int,
+    consecutive_transient: int,
+) -> None:
+    """Keep entities available on last known data until failures escalate."""
+    coordinator = CarrierDataUpdateCoordinator.__new__(CarrierDataUpdateCoordinator)
+    system = build_carrier_system()
+    coordinator.systems = [system]
+    coordinator.data = [CarrierDataUpdateCoordinator.mapped_system_data(system)]
+    coordinator._data_flush = True
+    coordinator.update_interval = None
+    coordinator.resiliency = ResiliencyState(unauthorized_threshold=3, transient_threshold=5)
+    coordinator.resiliency.consecutive_unauthorized = consecutive_unauthorized
+    coordinator.resiliency.consecutive_transient = consecutive_transient
+
+    async def fake_full_refresh() -> None:
+        """Raise a refresh failure that has not crossed its threshold."""
+        raise error
+
+    with patch.object(coordinator, "_async_full_refresh", fake_full_refresh):
+        result = await coordinator._async_update_data()
+
+    assert result == [CarrierDataUpdateCoordinator.mapped_system_data(system)]
+    assert coordinator._data_flush is True
+    assert coordinator.update_interval == timedelta(minutes=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "consecutive_transient"),
+    [
+        (CarrierApiConnectionError("gateway timeout"), 5),
+        (CarrierApiError("unexpected payload"), 0),
+    ],
+)
+async def test_update_data_raises_once_failure_escalates_or_is_untracked(
+    error: BaseException,
+    consecutive_transient: int,
+) -> None:
+    """Surface escalated transient failures and untracked errors as UpdateFailed."""
+    coordinator = CarrierDataUpdateCoordinator.__new__(CarrierDataUpdateCoordinator)
+    system = build_carrier_system()
+    coordinator.systems = [system]
+    coordinator.data = [CarrierDataUpdateCoordinator.mapped_system_data(system)]
+    coordinator._data_flush = True
+    coordinator.update_interval = None
+    coordinator.resiliency = ResiliencyState(unauthorized_threshold=3, transient_threshold=5)
+    coordinator.resiliency.consecutive_transient = consecutive_transient
+
+    async def fake_full_refresh() -> None:
+        """Raise an escalated or untracked refresh failure."""
+        raise error
+
+    with (
+        patch.object(coordinator, "_async_full_refresh", fake_full_refresh),
+        pytest.raises(UpdateFailed, match="Unexpected error"),
+    ):
+        await coordinator._async_update_data()
 
 
 @pytest.mark.asyncio
@@ -298,8 +378,9 @@ async def test_full_refresh_merges_new_changed_and_stale_systems(
     assert coordinator.systems[0] is existing
     assert coordinator.systems[0].profile.name == "Updated"
     assert [system.profile.serial for system in coordinator.systems] == ["ABC123", "NEW123"]
-    assert len(carrier_api.api_websocket.callbacks) == 2
-    assert coordinator.data_flush is False
+    assert carrier_api.api_websocket.callbacks == [coordinator.updated_callback]
+    assert coordinator.websocket_data_updater is not None
+    assert coordinator._data_flush is False
 
 
 @pytest.mark.asyncio
@@ -337,7 +418,7 @@ async def test_energy_refresh_records_one_unauthorized_per_cycle(
 async def test_update_data_forces_full_refresh_when_reconcile_interval_elapsed() -> None:
     """Force a full reconcile when websocket-maintained data is overdue for a full fetch."""
     coordinator = CarrierDataUpdateCoordinator.__new__(CarrierDataUpdateCoordinator)
-    coordinator.data_flush = False
+    coordinator._data_flush = False
     coordinator._intercept_guards = {}
     coordinator.systems = [build_carrier_system()]
     coordinator.timestamp_all_data = datetime.now(UTC) - timedelta(
@@ -350,7 +431,7 @@ async def test_update_data_forces_full_refresh_when_reconcile_interval_elapsed()
         """Record that the periodic poll performed a full reconcile."""
         nonlocal full_refresh_called
         full_refresh_called = True
-        self.data_flush = False
+        self._data_flush = False
 
     async def fake_energy_refresh(self: CarrierDataUpdateCoordinator) -> None:
         """Record that the periodic poll performed only an energy refresh."""
@@ -376,7 +457,7 @@ async def test_update_data_forces_full_refresh_when_reconcile_interval_elapsed()
 async def test_update_data_stays_energy_only_before_reconcile_interval() -> None:
     """Keep the periodic poll energy-only until the full-reconcile interval elapses."""
     coordinator = CarrierDataUpdateCoordinator.__new__(CarrierDataUpdateCoordinator)
-    coordinator.data_flush = False
+    coordinator._data_flush = False
     coordinator.systems = [build_carrier_system()]
     coordinator.timestamp_all_data = datetime.now(UTC) - timedelta(
         minutes=DEFAULT_FULL_REFRESH_INTERVAL_MINUTES - DEFAULT_UPDATE_INTERVAL_MINUTES
@@ -474,16 +555,16 @@ def test_full_reconcile_due_keeps_the_default_cadence() -> None:
 async def test_update_data_defers_scheduled_full_refresh_during_post_write_window() -> None:
     """Keep a due full refresh from ending a live post-write guard."""
     coordinator = CarrierDataUpdateCoordinator.__new__(CarrierDataUpdateCoordinator)
-    coordinator.data_flush = False
+    coordinator._data_flush = False
     coordinator.systems = [build_carrier_system()]
     coordinator.timestamp_all_data = datetime.now(UTC) - timedelta(
         minutes=DEFAULT_FULL_REFRESH_INTERVAL_MINUTES + 1
     )
     coordinator._intercept_guards = {
-        ("ABC123", None): {
-            "expires_at": datetime.now(UTC) + timedelta(minutes=2),
-            "mode": "cool",
-        }
+        ("ABC123", None): ModeGuard(
+            expires_at=datetime.now(UTC) + timedelta(minutes=2),
+            mode="cool",
+        )
     }
     calls: list[str] = []
 
@@ -535,19 +616,22 @@ async def test_begin_post_write_intercept_captures_written_target_only() -> None
     coordinator.begin_post_write_intercept(system.profile.serial, status_zone.api_id)
 
     mode_guard = coordinator._intercept_guards[(system.profile.serial, None)]
-    assert mode_guard["expires_at"] > datetime.now(UTC)
-    assert mode_guard["mode"] == system.config.mode
+    assert isinstance(mode_guard, ModeGuard)
+    assert mode_guard.expires_at > datetime.now(UTC)
+    assert mode_guard.mode == system.config.mode
     zone_guard = coordinator._intercept_guards[(system.profile.serial, status_zone.api_id)]
-    assert zone_guard["expires_at"] > datetime.now(UTC)
-    assert zone_guard["activity_type"] == status_zone.current_status_activity_type
-    assert zone_guard["cool_set_point"] == resolved.cool_set_point
-    assert zone_guard["heat_set_point"] == resolved.heat_set_point
+    assert isinstance(zone_guard, ZoneGuard)
+    assert zone_guard.expires_at > datetime.now(UTC)
+    assert zone_guard.activity_type == status_zone.current_status_activity_type
+    assert zone_guard.cool_set_point == resolved.cool_set_point
+    assert zone_guard.heat_set_point == resolved.heat_set_point
 
 
 @pytest.mark.asyncio
 async def test_reasserts_reverted_mode_and_still_publishes() -> None:
     """A reverted system mode is restored, and the message is still published."""
     coordinator = CarrierDataUpdateCoordinator.__new__(CarrierDataUpdateCoordinator)
+    coordinator.websocket_data_updater = None
     system = build_carrier_system()
     coordinator.systems = [system]
     coordinator._intercept_guards = {}
@@ -574,6 +658,7 @@ async def test_reasserts_reverted_mode_and_still_publishes() -> None:
 async def test_system_level_write_reasserts_mode_without_zone() -> None:
     """A system-level write (zone_api_id=None) protects mode and records no zone."""
     coordinator = CarrierDataUpdateCoordinator.__new__(CarrierDataUpdateCoordinator)
+    coordinator.websocket_data_updater = None
     system = build_carrier_system()
     coordinator.systems = [system]
     coordinator._intercept_guards = {}
@@ -605,6 +690,7 @@ async def test_system_level_write_reasserts_mode_without_zone() -> None:
 async def test_reasserts_reverted_setpoint_and_still_publishes() -> None:
     """A reverted set point is restored to the written value; message still published."""
     coordinator = CarrierDataUpdateCoordinator.__new__(CarrierDataUpdateCoordinator)
+    coordinator.websocket_data_updater = None
     system = build_carrier_system()
     coordinator.systems = [system]
     coordinator._intercept_guards = {}
@@ -638,6 +724,7 @@ async def test_reasserts_reverted_setpoint_and_still_publishes() -> None:
 async def test_matching_state_is_not_rewritten() -> None:
     """When nothing reverted, re-assert leaves state as-is and still publishes."""
     coordinator = CarrierDataUpdateCoordinator.__new__(CarrierDataUpdateCoordinator)
+    coordinator.websocket_data_updater = None
     system = build_carrier_system()
     coordinator.systems = [system]
     coordinator._intercept_guards = {}
@@ -668,6 +755,7 @@ async def test_control_revert_does_not_drop_other_system_update() -> None:
     Assistant.
     """
     coordinator = CarrierDataUpdateCoordinator.__new__(CarrierDataUpdateCoordinator)
+    coordinator.websocket_data_updater = None
     system_a = build_carrier_system(serial="A", zone_id="1")
     system_b = build_carrier_system(serial="B", zone_id="2")
     coordinator.systems = [system_a, system_b]
@@ -704,6 +792,7 @@ async def test_legit_change_on_unwritten_system_survives() -> None:
     untouched instead of being reverted to the written system's stale snapshot.
     """
     coordinator = CarrierDataUpdateCoordinator.__new__(CarrierDataUpdateCoordinator)
+    coordinator.websocket_data_updater = None
     system_a = build_carrier_system(serial="A", zone_id="1")
     system_b = build_carrier_system(serial="B", zone_id="2")
     coordinator.systems = [system_a, system_b]
@@ -741,6 +830,7 @@ async def test_overlapping_windows_protect_each_written_target() -> None:
     write overwrite the first, silently abandoning the first target's revert guard.
     """
     coordinator = CarrierDataUpdateCoordinator.__new__(CarrierDataUpdateCoordinator)
+    coordinator.websocket_data_updater = None
     system_a = build_carrier_system(serial="A", zone_id="1")
     system_b = build_carrier_system(serial="B", zone_id="2")
     coordinator.systems = [system_a, system_b]
@@ -784,6 +874,7 @@ async def test_overlapping_windows_protect_each_written_target() -> None:
 async def test_updated_callback_notifies_when_not_in_window() -> None:
     """Outside a post-write window, updates publish normally without re-assert."""
     coordinator = CarrierDataUpdateCoordinator.__new__(CarrierDataUpdateCoordinator)
+    coordinator.websocket_data_updater = None
     coordinator.systems = [build_carrier_system()]
     coordinator._intercept_guards = {}
 
@@ -803,14 +894,15 @@ async def test_updated_callback_notifies_when_not_in_window() -> None:
 async def test_expired_guard_is_pruned_and_not_reasserted() -> None:
     """A guard past its expiry is dropped and no longer re-asserts a revert."""
     coordinator = CarrierDataUpdateCoordinator.__new__(CarrierDataUpdateCoordinator)
+    coordinator.websocket_data_updater = None
     system = build_carrier_system()
     coordinator.systems = [system]
     original_mode = system.config.mode
     coordinator._intercept_guards = {
-        (system.profile.serial, None): {
-            "expires_at": datetime.now(UTC) - timedelta(seconds=1),
-            "mode": original_mode,
-        }
+        (system.profile.serial, None): ModeGuard(
+            expires_at=datetime.now(UTC) - timedelta(seconds=1),
+            mode=original_mode,
+        )
     }
 
     # Stale replay reverts the mode after the guard has already expired.
@@ -842,6 +934,7 @@ async def test_same_system_zone_guard_expiry_is_independent() -> None:
     per-system clock would let the sibling write extend the first zone's guard.
     """
     coordinator = CarrierDataUpdateCoordinator.__new__(CarrierDataUpdateCoordinator)
+    coordinator.websocket_data_updater = None
     system = build_carrier_system(serial="A", zone_id="1", second_zone_id="2")
     coordinator.systems = [system]
     coordinator._intercept_guards = {}
@@ -857,8 +950,9 @@ async def test_same_system_zone_guard_expiry_is_independent() -> None:
     coordinator.begin_post_write_intercept("A", "1")
     coordinator.begin_post_write_intercept("A", "2")
     # Zone 1's own five minutes have elapsed while zone 2's guard is still live.
-    coordinator._intercept_guards[("A", "1")]["expires_at"] = datetime.now(UTC) - timedelta(
-        seconds=1
+    coordinator._intercept_guards[("A", "1")] = replace(
+        coordinator._intercept_guards[("A", "1")],
+        expires_at=datetime.now(UTC) - timedelta(seconds=1),
     )
 
     # One websocket message: zone 1 gets a legitimate NEW value; zone 2 is stale-reverted.
@@ -900,10 +994,10 @@ async def test_full_refresh_ends_post_write_window(
     )
     coordinator._websocket_initialized = True
     coordinator._intercept_guards = {
-        ("ABC123", None): {
-            "expires_at": datetime.now(UTC) + timedelta(minutes=1),
-            "mode": "cool",
-        }
+        ("ABC123", None): ModeGuard(
+            expires_at=datetime.now(UTC) + timedelta(minutes=1),
+            mode="cool",
+        )
     }
 
     await coordinator._async_full_refresh()
@@ -971,6 +1065,7 @@ async def test_energy_refresh_escalates_after_threshold(
 async def test_updated_callback_records_timestamp_and_notifies_listeners() -> None:
     """Handle websocket callbacks by timestamping and notifying listeners."""
     coordinator = CarrierDataUpdateCoordinator.__new__(CarrierDataUpdateCoordinator)
+    coordinator.websocket_data_updater = None
     coordinator.systems = [build_carrier_system()]
     coordinator._intercept_guards = {}
     notified = False
@@ -996,6 +1091,7 @@ async def test_updated_callback_does_not_timestamp_messages_without_a_device(
 ) -> None:
     """Leave the websocket timestamp alone for keepalive replies and other non-device messages."""
     coordinator = CarrierDataUpdateCoordinator.__new__(CarrierDataUpdateCoordinator)
+    coordinator.websocket_data_updater = None
     coordinator.systems = [build_carrier_system()]
     coordinator._intercept_guards = {}
     coordinator.timestamp_websocket = None
@@ -1004,6 +1100,62 @@ async def test_updated_callback_does_not_timestamp_messages_without_a_device(
         await coordinator.updated_callback(message)
 
     assert coordinator.timestamp_websocket is None
+
+
+@pytest.mark.asyncio
+async def test_updated_callback_applies_message_with_websocket_data_updater() -> None:
+    """Hand each websocket message to the data updater before notifying listeners."""
+    coordinator = CarrierDataUpdateCoordinator.__new__(CarrierDataUpdateCoordinator)
+    coordinator.systems = [build_carrier_system()]
+    coordinator._intercept_guards = {}
+    coordinator._data_flush = False
+    handled: list[str] = []
+
+    async def fake_message_handler(message: str) -> None:
+        """Record the message handed to the data updater."""
+        handled.append(message)
+
+    coordinator.websocket_data_updater = SimpleNamespace(  # type: ignore[assignment]
+        message_handler=fake_message_handler
+    )
+
+    with patch.object(coordinator, "async_update_listeners", lambda: None):
+        await coordinator.updated_callback('{"deviceId": "ABC123"}')
+
+    assert handled == ['{"deviceId": "ABC123"}']
+    assert coordinator._data_flush is False
+
+
+@pytest.mark.asyncio
+async def test_updated_callback_flushes_data_on_partial_message() -> None:
+    """Request a full refresh when a websocket message is not valid JSON."""
+    coordinator = CarrierDataUpdateCoordinator.__new__(CarrierDataUpdateCoordinator)
+    coordinator.systems = [build_carrier_system()]
+    coordinator._intercept_guards = {}
+    coordinator._data_flush = False
+    coordinator.websocket_data_updater = WebsocketDataUpdater(systems=coordinator.systems)
+    refresh_requests = 0
+    notified = False
+
+    async def fake_request_refresh() -> None:
+        """Record the refresh request."""
+        nonlocal refresh_requests
+        refresh_requests += 1
+
+    def fake_update_listeners() -> None:
+        """Record listener notification."""
+        nonlocal notified
+        notified = True
+
+    with (
+        patch.object(coordinator, "async_request_refresh", fake_request_refresh),
+        patch.object(coordinator, "async_update_listeners", fake_update_listeners),
+    ):
+        await coordinator.updated_callback('{"deviceId": "ABC123", "payload": {')
+
+    assert coordinator._data_flush is True
+    assert refresh_requests == 1
+    assert notified is True
 
 
 def test_system_returns_matching_system_or_none() -> None:
@@ -1031,6 +1183,7 @@ def _bare_coordinator(
     coordinator.systems = [build_carrier_system()]
     coordinator.entry_level_systems = []
     coordinator._intercept_guards = {}
+    coordinator.websocket_data_updater = None
     coordinator.resiliency = ResiliencyState(
         unauthorized_threshold=UNAUTHORIZED_RETRY_THRESHOLD,
         transient_threshold=TRANSIENT_FAILURE_THRESHOLD,
@@ -1071,13 +1224,15 @@ def test_reassert_restores_status_when_the_activity_has_no_config_entry() -> Non
     coordinator = _bare_coordinator()
     coordinator.begin_post_write_intercept("ABC123", "1")
     guard = coordinator._intercept_guards[("ABC123", "1")]
-    guard["activity_type"] = ActivityTypes.WAKE
+    assert isinstance(guard, ZoneGuard)
+    guard = replace(guard, activity_type=ActivityTypes.WAKE)
+    coordinator._intercept_guards[("ABC123", "1")] = guard
     status_zone = coordinator.systems[0].status.zones[0]
 
     coordinator._reassert_control()
 
     assert status_zone.current_status_activity_type == ActivityTypes.WAKE
-    assert status_zone.heat_set_point == guard["heat_set_point"]
+    assert status_zone.heat_set_point == guard.heat_set_point
 
 
 @pytest.mark.asyncio
@@ -1085,7 +1240,7 @@ def test_reassert_restores_status_when_the_activity_has_no_config_entry() -> Non
 async def test_update_data_and_writes_propagate_cancellation(error: BaseException) -> None:
     """Never swallow cancellation or interpreter shutdown."""
     coordinator = _bare_coordinator()
-    coordinator.data_flush = True
+    coordinator._data_flush = True
 
     async def raise_error() -> None:
         """Raise the parametrized error."""
@@ -1189,7 +1344,7 @@ async def test_reconcile_failed_write_swallows_refresh_failures(
 ) -> None:
     """Only force a full read for transport or auth failures, and never raise."""
     coordinator = _bare_coordinator()
-    coordinator.data_flush = False
+    coordinator._data_flush = False
 
     async def failing_refresh() -> None:
         """Fail the reconciliation refresh."""
@@ -1198,7 +1353,7 @@ async def test_reconcile_failed_write_swallows_refresh_failures(
     with patch.object(coordinator, "async_refresh", failing_refresh):
         await coordinator._async_reconcile_failed_write("set mode", error)
 
-    assert coordinator.data_flush is expect_flush
+    assert coordinator._data_flush is expect_flush
 
 
 @pytest.mark.asyncio
@@ -1243,3 +1398,36 @@ def test_mapped_system_data_rejects_non_mapping_payloads() -> None:
 
     with pytest.raises(TypeError, match="non-mapping payload"):
         CarrierDataUpdateCoordinator.mapped_system_data(system)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("immediate", "expected_call"),
+    [(True, "async_refresh"), (False, "async_request_refresh")],
+)
+async def test_request_full_refresh_marks_data_dirty_and_refreshes(
+    hass: HomeAssistant,
+    immediate: bool,
+    expected_call: str,
+) -> None:
+    """Flag a full read, then refresh now or through the debouncer."""
+    coordinator = CarrierDataUpdateCoordinator(hass, FakeCarrierApiConnection())
+    coordinator._data_flush = False
+    calls: list[str] = []
+
+    async def _record_refresh() -> None:
+        """Record a direct refresh."""
+        calls.append("async_refresh")
+
+    async def _record_request_refresh() -> None:
+        """Record a debounced refresh request."""
+        calls.append("async_request_refresh")
+
+    with (
+        patch.object(coordinator, "async_refresh", _record_refresh),
+        patch.object(coordinator, "async_request_refresh", _record_request_refresh),
+    ):
+        await coordinator.async_request_full_refresh(immediate=immediate)
+
+    assert coordinator._data_flush is True
+    assert calls == [expected_call]

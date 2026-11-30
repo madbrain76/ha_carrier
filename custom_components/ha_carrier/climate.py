@@ -43,6 +43,7 @@ from .const import (
     MAX_HUMIDITY,
     MIN_HUMIDITY,
     PROGRAM_READBACK_DELAY_S,
+    VACATION_READBACK_DELAY_S,
 )
 from .coordinator import CarrierDataUpdateCoordinator
 from .entity import CarrierZoneEntity, async_add_entities_for_systems
@@ -170,7 +171,7 @@ class CarrierClimate(CarrierZoneEntity, ClimateEntity):
             zone_api_id=zone_api_id,
             unique_id_suffix=unique_id_suffix,
         )
-        self._cancel_program_readback: CALLBACK_TYPE | None = None
+        self._cancel_readback: CALLBACK_TYPE | None = None
         self._sync_entity_attrs()
 
     def _current_activity(self) -> ConfigZoneActivity | None:
@@ -389,7 +390,7 @@ class Thermostat(CarrierClimate):
             hvac_mode: Requested Home Assistant HVAC mode.
 
         Raises:
-            ValueError: Raised when the provided mode is unsupported.
+            ServiceValidationError: Raised when the mode is unsupported.
         """
         _LOGGER.debug("set_hvac_mode; hvac_mode: %s", hvac_mode)
         match hvac_mode.strip().lower():
@@ -404,7 +405,11 @@ class Thermostat(CarrierClimate):
             case HVACMode.FAN_ONLY:
                 mode = SystemModes.FAN_ONLY
             case _:
-                raise ValueError(f"unsupported mode: {hvac_mode}")
+                raise ServiceValidationError(
+                    translation_domain=DOMAIN,
+                    translation_key="unsupported_hvac_mode",
+                    translation_placeholders={"hvac_mode": str(hvac_mode)},
+                )
         await self.coordinator.async_perform_api_call(
             "set hvac mode",
             partial(
@@ -448,8 +453,7 @@ class Thermostat(CarrierClimate):
                     zone_id=self._required_zone_api_id,
                 ),
             )
-            self.coordinator.data_flush = True
-            await self.coordinator.async_refresh()
+            await self.coordinator.async_request_full_refresh(immediate=True)
             return
 
         activity_type = ActivityTypes(preset_mode.strip().lower())
@@ -748,23 +752,62 @@ class Thermostat(CarrierClimate):
         # A plain refresh after a write is the light energy refresh; force a
         # full read now, and once more after PROGRAM_READBACK_DELAY_S, because
         # the cloud returns the old day for a while after the write.
-        self.coordinator.data_flush = True
-        await self.coordinator.async_refresh()
-        if self._cancel_program_readback is not None:
-            self._cancel_program_readback()
-        self._cancel_program_readback = async_call_later(
-            self.hass, PROGRAM_READBACK_DELAY_S, self._async_read_program_again
-        )
+        await self.coordinator.async_request_full_refresh(immediate=True)
+        self._schedule_readback(PROGRAM_READBACK_DELAY_S)
 
-    async def _async_read_program_again(self, _now: Any) -> None:
-        """Read the program in full once the cloud shows a program write."""
-        self._cancel_program_readback = None
-        self.coordinator.data_flush = True
-        await self.coordinator.async_refresh()
+    async def async_cancel_system_vacation(self) -> None:
+        """End the Carrier system's Vacation without touching zone settings.
+
+        Vacation is a system-wide flag, so this ends it for every zone of the
+        system; ``resume`` only clears a zone's hold and can land back in
+        Vacation. Vacation dates, set points, holds and schedules are left as
+        they are. Nothing is sent when the latest refresh shows Vacation off.
+
+        Raises:
+            HomeAssistantError: When the Carrier refuses the write or cannot be
+                reached.
+        """
+        if not self.carrier_system.config.vacation_enabled:
+            _LOGGER.debug("cancel_system_vacation; vacation already off, nothing sent")
+            return
+        await self.coordinator.async_perform_api_call(
+            "cancel system vacation",
+            partial(
+                self.coordinator.api_connection.set_system_vacation,
+                system_serial=self.carrier_system.profile.serial,
+                enabled=False,
+            ),
+        )
+        self.carrier_system.config.vacation_enabled = False
+        # The cloud keeps reporting Vacation on for a few minutes after the
+        # write, so read now for the zones' activities and once more later.
+        await self.coordinator.async_request_full_refresh(immediate=True)
+        self._schedule_readback(VACATION_READBACK_DELAY_S)
+
+    def _schedule_readback(self, delay: float) -> None:
+        """Schedule one full read once the cloud shows a write.
+
+        A pending read-back is replaced, so only the latest one runs.
+
+        Args:
+            delay: Seconds to wait before the read.
+        """
+        if self._cancel_readback is not None:
+            self._cancel_readback()
+        self._cancel_readback = async_call_later(self.hass, delay, self._async_read_again)
+
+    async def _async_read_again(self, _now: Any) -> None:
+        """Read in full once the cloud shows a write.
+
+        Args:
+            _now: Time the read-back fired, unused.
+        """
+        self._cancel_readback = None
+        await self.coordinator.async_request_full_refresh(immediate=True)
 
     async def async_will_remove_from_hass(self) -> None:
-        """Cancel a pending program read-back with the entity."""
-        if self._cancel_program_readback is not None:
-            self._cancel_program_readback()
-            self._cancel_program_readback = None
+        """Cancel a pending read-back with the entity."""
+        if self._cancel_readback is not None:
+            self._cancel_readback()
+            self._cancel_readback = None
         await super().async_will_remove_from_hass()
